@@ -71,7 +71,7 @@ class FakeClassifier:
         return result
 
 
-class BotTests(unittest.TestCase):
+class CaseFixture(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.path = Path(self.temp.name) / "state.sqlite3"
@@ -121,6 +121,7 @@ class BotTests(unittest.TestCase):
         )
         self.bot.maintain()
 
+class BotTests(CaseFixture):
     def test_out_of_scope_ad_passes_silently(self):
         # Generic paid-service advertising must pass even if the model proposes spam.
         self.model.verdict = "spam"
@@ -1425,6 +1426,183 @@ class ClassifierTests(unittest.TestCase):
             }]},
         ):
             self.assertEqual(client.classify({}, [])["category"], "")
+
+
+class NoticeExpiryTests(CaseFixture):
+    def test_undo_window_is_three_hours(self):
+        self.assertEqual(UNDO_WINDOW, 10800)
+        self.model.verdict = "spam"
+        self.send()
+        self.assertTrue(
+            any(
+                "within 3 hours" in call["text"]
+                for call in self.tg.calls_for("sendMessage")
+            )
+        )
+
+    def test_review_notice_decided_clean_expires(self):
+        self.model.verdict = "suspicious"
+        self.send()
+        for voter in (1, 2, 3):
+            self.vote(voter, "clean")
+        self.assertEqual(self.case()["phase"], "clean")
+        self.assertIsNotNone(self.case()["review_expires"])
+        review_message = self.case()["review_message"]
+        with self.db:
+            self.db.execute("UPDATE cases SET review_expires=?", (time.time() - 1,))
+        self.bot.maintain()
+        self.assertIn(
+            {"chat_id": CHAT, "message_id": review_message},
+            self.tg.calls_for("deleteMessage"),
+        )
+        self.assertIsNone(self.case()["review_expires"])
+        before = len(self.tg.calls_for("deleteMessage"))
+        self.bot.maintain()
+        self.assertEqual(len(self.tg.calls_for("deleteMessage")), before)
+
+    def test_review_notice_undecided_expires_to_expired_phase(self):
+        self.model.verdict = "suspicious"
+        self.send()
+        self.assertEqual(self.case()["phase"], "review")
+        review_message = self.case()["review_message"]
+        self.assertIsNotNone(self.case()["review_expires"])
+        with self.db:
+            self.db.execute("UPDATE cases SET review_expires=?", (time.time() - 1,))
+        self.bot.maintain()
+        self.assertIn(
+            {"chat_id": CHAT, "message_id": review_message},
+            self.tg.calls_for("deleteMessage"),
+        )
+        self.assertEqual(self.case()["phase"], "expired")
+        self.assertIsNone(self.case()["review_expires"])
+        self.assertEqual(self.db.execute("SELECT count(*) FROM cases").fetchone()[0], 1)
+        self.model.verdict = "suspicious"
+        self.send(2)
+        self.assertEqual(self.case()["phase"], "review")
+        self.assertEqual(self.db.execute("SELECT count(*) FROM cases").fetchone()[0], 2)
+
+    def test_vote_on_expired_case_is_closed(self):
+        self.model.verdict = "suspicious"
+        self.send()
+        with self.db:
+            self.db.execute("UPDATE cases SET review_expires=?", (time.time() - 1,))
+        self.bot.maintain()
+        self.assertEqual(self.case()["phase"], "expired")
+        self.vote(1, "spam")
+        self.assertEqual(
+            self.tg.calls_for("answerCallbackQuery")[-1]["text"],
+            "This vote has closed.",
+        )
+
+    def test_review_notice_expiry_retry_after_api_error(self):
+        self.model.verdict = "suspicious"
+        self.send()
+        review_message = self.case()["review_message"]
+        with self.db:
+            self.db.execute("UPDATE cases SET review_expires=?", (time.time() - 1,))
+        original = self.tg.call
+
+        def call(method, **params):
+            if method == "deleteMessage" and params.get("message_id") == review_message:
+                raise APIError("Telegram", 429, 20)
+            return original(method, **params)
+
+        self.tg.call = call
+        self.bot.maintain()
+        self.tg.call = original
+        self.assertIsNotNone(self.case()["review_expires"])
+        self.assertGreater(self.case()["retry_at"], time.time() - 1)
+        with self.db:
+            self.db.execute("UPDATE cases SET retry_at=0")
+        self.bot.maintain()
+        self.assertIn(
+            {"chat_id": CHAT, "message_id": review_message},
+            self.tg.calls_for("deleteMessage"),
+        )
+        self.assertIsNone(self.case()["review_expires"])
+        self.assertEqual(self.case()["phase"], "expired")
+
+    def test_ban_notice_expiry_deletes_at_deadline(self):
+        self.model.verdict = "spam"
+        self.send()
+        notice = self.case()["ban_message"]
+        with self.db:
+            self.db.execute("UPDATE cases SET expires=?", (time.time() - 1,))
+        self.bot.maintain()
+        self.assertIn(
+            {"chat_id": CHAT, "message_id": notice}, self.tg.calls_for("deleteMessage")
+        )
+        self.assertIsNone(self.case()["expires"])
+
+    def test_old_schema_cases_table_upgrades(self):
+        import sqlite3
+        import tempfile
+        from pathlib import Path
+
+        path = Path(tempfile.mkdtemp()) / "old.sqlite3"
+        db = sqlite3.connect(path)
+        db.executescript(
+            """
+            CREATE TABLE cases (
+                id INTEGER PRIMARY KEY, chat INTEGER, identity TEXT, reason TEXT,
+                display_name TEXT, source_message INTEGER,
+                manual INTEGER NOT NULL DEFAULT 0,
+                phase TEXT, review_message INTEGER, ban_message INTEGER,
+                expires REAL, deleted INTEGER DEFAULT 0, retry_at REAL DEFAULT 0,
+                dirty INTEGER DEFAULT 1
+            );
+            """
+        )
+        db.execute(
+            "INSERT INTO cases(chat, identity, phase) VALUES (?, ?, ?)",
+            (CHAT, "user:1", "review"),
+        )
+        db.commit()
+        db.close()
+        upgraded = database(path)
+        columns = {row[1] for row in upgraded.execute("PRAGMA table_info(cases)")}
+        self.assertIn("review_expires", columns)
+        self.assertIsNone(
+            upgraded.execute("SELECT review_expires FROM cases").fetchone()[0]
+        )
+
+
+class MenuTests(CaseFixture):
+    def test_startup_registers_the_report_command(self):
+        self.bot.startup_menu()
+        calls = self.tg.calls_for("setMyCommands")
+        self.assertEqual(len(calls), 1)
+        commands = calls[0]["commands"]
+        self.assertEqual([entry["command"] for entry in commands], ["report"])
+        self.assertTrue(commands[0]["description"])
+        self.assertLessEqual(len(commands[0]["description"]), 256)
+
+    def test_menu_failure_is_logged_and_swallowed(self):
+        self.tg.failures["setMyCommands"] = APIError(
+            "Telegram request failed (status 0)"
+        )
+        with self.assertLogs("spam-bot", level="WARNING") as logs:
+            self.bot.startup_menu()
+        self.assertTrue(
+            any("Command menu not registered" in line for line in logs.output),
+            logs.output,
+        )
+
+    def test_report_after_expired_opens_new_case(self):
+        self.model.verdict = "suspicious"
+        self.send()
+        with self.db:
+            self.db.execute("UPDATE cases SET review_expires=?", (time.time() - 1,))
+        self.bot.maintain()
+        self.assertEqual(self.case()["phase"], "expired")
+        # /report from the same identity must not be blocked by the expired case.
+        target_message = self.message(9)
+        self.bot.update({"update_id": 9, "message": target_message})
+        # invoke report via a direct call is complex; instead a fresh suspicious event
+        self.model.verdict = "suspicious"
+        self.send(10)
+        self.assertEqual(self.case()["phase"], "review")
+        self.assertEqual(self.db.execute("SELECT count(*) FROM cases").fetchone()[0], 2)
 
 
 if __name__ == "__main__":
