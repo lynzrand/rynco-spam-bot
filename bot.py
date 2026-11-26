@@ -29,11 +29,19 @@ ADMINS = {"creator", "administrator"}
 # day of the narrower gambling+adult-only scope).
 SCOPE_CATEGORIES = {"gambling", "adult", "account"}
 KNOWN_CATEGORIES = SCOPE_CATEGORIES | {"other"}
-# How long a ban notice accepts "not spam"; the notice expires with it.
-UNDO_WINDOW = 5 * 3600
+# How long a ban/review notice accepts "not spam"; the notice expires with it.
+UNDO_WINDOW = 3 * 3600
 # Distinct current members needed to decide a case. A manual /report counts its
 # reporter as the first endorsement (Rynco, 2026-11-16: 三个人含举报者).
 DECISIVE_VOTES = 3
+# Public command menu, published on every start (setMyCommands). Only /report is a
+# command; the moderation buttons are inline callbacks, not commands.
+COMMANDS = [
+    {
+        "command": "report",
+        "description": "回复一条消息举报垃圾广告（需 3 人附议）",
+    },
+]
 # Only messages sent in the last ten minutes are deleted on a ban (Rynco, 2026-09-22):
 # scraping an occasional false positive's whole posting history out of the group is far
 # worse than leaving an old ad line behind. Message deletions are irreversible.
@@ -298,7 +306,7 @@ def database(path):
             manual INTEGER NOT NULL DEFAULT 0,
             phase TEXT, review_message INTEGER, ban_message INTEGER,
             expires REAL, deleted INTEGER DEFAULT 0, retry_at REAL DEFAULT 0,
-            dirty INTEGER DEFAULT 1
+            dirty INTEGER DEFAULT 1, review_expires REAL
         );
         CREATE INDEX IF NOT EXISTS subject_cases ON cases(chat, identity, phase);
         CREATE TABLE IF NOT EXISTS votes (
@@ -320,6 +328,11 @@ def database(path):
             db.execute(
                 "ALTER TABLE cases ADD COLUMN manual INTEGER NOT NULL DEFAULT 0"
             )
+    if "review_expires" not in {
+        row[1] for row in db.execute("PRAGMA table_info(cases)")
+    }:
+        with db:
+            db.execute("ALTER TABLE cases ADD COLUMN review_expires REAL")
     return db
 
 
@@ -1067,6 +1080,16 @@ class Bot:
             f"{count} of {DECISIVE_VOTES} endorsements.",
         )
 
+    def menu(self):
+        """Publish the command menu; a failure here must never stop moderation."""
+        self.tg.call("setMyCommands", commands=COMMANDS)
+
+    def startup_menu(self):
+        try:
+            self.menu()
+        except APIError as exc:
+            LOG.warning("Command menu not registered: %s", exc)
+
     def delete(self, chat, message):
         try:
             self.tg.call("deleteMessage", chat_id=chat, message_id=message)
@@ -1093,6 +1116,12 @@ class Bot:
                     exc.code == 400
                     and "message is not modified" in exc.description.lower()
                 ):
+                    if field == "review_message":
+                        with self.db:
+                            self.db.execute(
+                                "UPDATE cases SET review_expires=? WHERE id=?",
+                                (time.time() + UNDO_WINDOW, case["id"]),
+                            )
                     return
                 if (
                     exc.code == 400
@@ -1102,6 +1131,12 @@ class Bot:
                         self.notice({**dict(case), field: None}, text, buttons, field)
                     return
                 raise
+            if field == "review_message":
+                with self.db:
+                    self.db.execute(
+                        "UPDATE cases SET review_expires=? WHERE id=?",
+                        (time.time() + UNDO_WINDOW, case["id"]),
+                    )
         else:
             if field == "review_message" and case["source_message"]:
                 params["reply_parameters"] = {
@@ -1117,8 +1152,8 @@ class Bot:
                     )
                 else:
                     self.db.execute(
-                        "UPDATE cases SET review_message=? WHERE id=?",
-                        (sent["message_id"], case["id"]),
+                        "UPDATE cases SET review_message=?,review_expires=? WHERE id=?",
+                        (sent["message_id"], time.time() + UNDO_WINDOW, case["id"]),
                     )
 
     def advance(self, case):
@@ -1127,6 +1162,10 @@ class Bot:
         kind, target = case["identity"].split(":")
         target = int(target)
         phase = case["phase"]
+        if phase == "expired":
+            with self.db:
+                self.db.execute("UPDATE cases SET dirty=0 WHERE id=?", (case_id,))
+            return
         if phase == "ban":
             if kind == "user" and self.member(chat, target)["status"] in ADMINS:
                 with self.db:
@@ -1240,6 +1279,11 @@ class Bot:
                     [],
                     "review_message",
                 )
+                with self.db:
+                    self.db.execute(
+                        "UPDATE cases SET review_expires=? WHERE id=?",
+                        (time.time() + UNDO_WINDOW, case_id),
+                    )
         with self.db:
             self.db.execute("UPDATE cases SET dirty=0 WHERE id=?", (case_id,))
 
@@ -1260,6 +1304,36 @@ class Bot:
                     )
             except APIError as exc:
                 LOG.warning("Notice for case %s could not expire: %s", case["id"], exc)
+                with self.db:
+                    self.db.execute(
+                        "UPDATE cases SET retry_at=? WHERE id=?",
+                        (time.time() + max(10, exc.retry_after), case["id"]),
+                    )
+        for case in self.db.execute(
+            "SELECT * FROM cases WHERE review_expires<=? AND retry_at<=?",
+            (time.time(), time.time()),
+        ).fetchall():
+            if case["chat"] not in self.chats:
+                continue
+            if not case["review_message"]:
+                continue
+            try:
+                self.delete(case["chat"], case["review_message"])
+                with self.db:
+                    if case["phase"] == "review":
+                        self.db.execute(
+                            "UPDATE cases SET review_expires=NULL,phase='expired' WHERE id=?",
+                            (case["id"],),
+                        )
+                    else:
+                        self.db.execute(
+                            "UPDATE cases SET review_expires=NULL WHERE id=?",
+                            (case["id"],),
+                        )
+            except APIError as exc:
+                LOG.warning(
+                    "Review notice for case %s could not expire: %s", case["id"], exc
+                )
                 with self.db:
                     self.db.execute(
                         "UPDATE cases SET retry_at=? WHERE id=?",
@@ -1333,6 +1407,7 @@ class Bot:
                 raise SystemExit(
                     f"Chat {chat} must be a supergroup; grant the bot delete and ban permissions."
                 )
+        self.startup_menu()
         LOG.info("Polling %d supergroup(s)", len(self.chats))
         while True:
             self.drain()

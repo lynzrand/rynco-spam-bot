@@ -75,7 +75,9 @@ endorsements close the case without a ban. The ban then takes the normal path: n
 `revoke_messages`, deletions limited to the last ten minutes (the reported message is
 included even if the bot never observed it), and the same 5-hour moderator **undo**.
 The classifier is not consulted — a manual report is the members' judgment, so the
-in-scope category gate does not apply to it. A report is refused for administrators,
+in-scope category gate does not apply to it. `/report` is published in the bot's
+command menu on every start (`setMyCommands`); a failed registration is logged and
+does not stop moderation. A report is refused for administrators,
 the reporter's own message, bot or anonymous-admin posts, and an identity that already
 has an open or handled case; a second `/report` on an open case only adds the
 reporter's endorsement. Every refusal is answered in the group, since the bot cannot
@@ -130,18 +132,19 @@ DM a member.
   user/sender-chat method, and deletes messages. Sender-chat
   bans require deleting observed messages individually. Post a ban notice with a
   **not spam** member-vote button and an **undo (moderator)** button that last
-  5 hours from posting. Three distinct current members voting **not spam** within
+  3 hours from posting. Three distinct current members voting **not spam** within
   that window unban and permanently exempt the identity, using the same restoration
   path as moderator undo. Two votes are insufficient. Votes are immutable, with no
   self-votes or forwarded/cross-chat buttons; spam votes on a ban notice are rejected.
 - **Suspicious:** post **spam / not spam** buttons. The first side to reach **three
   distinct current group members** wins. One immutable vote per person; no self-votes
   or forwarded/cross-chat buttons. A not-spam vote closes that case without exempting
-  the remaining initial messages. Pending reviews have no time limit. New clear spam
-  evidence can supersede an unresolved review; that escalation clears existing
-  review votes so they cannot count toward unbanning the escalated case.
+  the remaining initial messages. A review notice expires 3 hours after it is posted
+  or refreshed; if it expires undecided the case closes without a ban or exemption.
+  New clear spam evidence can supersede an unresolved review; that escalation clears
+  existing review votes so they cannot count toward unbanning the escalated case.
 - **Undo:** one click by the group owner or an administrator with ban permissions
-  on **undo (moderator)** within the same 5-hour window unbans and permanently exempts
+  on **undo (moderator)** within the same 3-hour window unbans and permanently exempts
   that identity **in this group**. Ordinary members use the three-vote **not spam**
   path instead. Exemption is saved only after the unban succeeds. The person may
   rejoin; Telegram cannot restore deleted messages. A sender-chat exemption cannot
