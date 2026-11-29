@@ -48,13 +48,18 @@ and Chat Completions responses. There is no silent fallback to another paid prov
 
 ## Behavior
 
-Only gambling, adult/pornographic, and account-trading advertising is acted on. Everything
-else, including task/rebate scams, makeup, consulting, investment bait, and phishing, is
-ignored. Explicit adult media without promotion is also ignored.
+Only gambling, adult/pornographic, account-trading, and illegal-service advertising is
+acted on. The illegal family is a closed enumeration — `doxx` (personal-data lookup /
+开盒), `payments` (四件套, 卡池, 跑分平台, 代收代付), `forged` (假证, 办证, 代开发票),
+`drugs`, `leak` (拖库, 撞库, 数据库出售) — and promoting one of them counts even with
+no price or contact handle (Rynco, 2026-11-29). Everything else, including task/rebate
+scams, makeup, consulting, investment bait, phishing, VPN tools, politics and copyright,
+is ignored. Explicit adult media without promotion is also ignored.
 
 The classifier returns `verdict`, `reason`, `basis`, and `category` (`gambling`,
-`adult`, `account`, or `other`). The code normalizes category whitespace and case for its
-scope gate: `other` passes as clean with downgrade label `category=other`; missing
+`adult`, `account`, `doxx`, `payments`, `forged`, `drugs`, `leak`, or `other`). The code
+normalizes category whitespace and case for its scope gate: `other` passes as clean with
+downgrade label `category=other`; missing
 or unexpected categories cap non-clean verdicts at a member vote with label
 `category=missing`. The content-free zero-factor rule takes precedence.
 

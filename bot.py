@@ -26,8 +26,19 @@ UPDATES = [
 ADMINS = {"creator", "administrator"}
 # In-scope advertising: gambling, adult, and account trading (Rynco, 2026-11-13:
 # 「卖号还是封吧」 — account/social/game/AI account sales are banned again, after a
-# day of the narrower gambling+adult-only scope).
-SCOPE_CATEGORIES = {"gambling", "adult", "account"}
+# day of the narrower gambling+adult-only scope), plus the illegal-goods family
+# (Rynco, 2026-11-29, asked for a catch-all for content no country legalises, then
+# locked it to an enumeration: 「不带报价只要有宣传这些非法服务就算」 — promoting an
+# enumerated illegal service is enough, no price or contact handle required).
+#
+# The family is a CLOSED enumeration on purpose. "Anything illegal in some country"
+# is not a category the model may invent: an open-ended one turns into a
+# false-positive machine (VPN/翻墙 ads, politics, copyright, scalping, drugs
+# *discussion*) and the model's inference is exactly what produced the first twelve
+# false bans. A category outside this set can never ban; unknown categories are
+# capped at a member vote by the gate below.
+ILLEGAL_CATEGORIES = {"doxx", "payments", "forged", "drugs", "leak"}
+SCOPE_CATEGORIES = {"gambling", "adult", "account"} | ILLEGAL_CATEGORIES
 KNOWN_CATEGORIES = SCOPE_CATEGORIES | {"other"}
 # How long a ban/review notice accepts "not spam"; the notice expires with it.
 UNDO_WINDOW = 3 * 3600
@@ -52,7 +63,8 @@ DELETE_WINDOW = 10 * 60
 # with an ordinary message was banned on an inference from the price alone). Rynco's
 # rule: spam in the sender's own message — text, caption, entities, attached media —
 # bans at once; otherwise at least two other factors must be present, including
-# gambling, adult or account-trading wording. Both paths require an in-scope category.
+# gambling, adult, account-trading or illegal-service wording. Both paths require an
+# in-scope category.
 FUNNEL_MARKERS = (
     "看我简介",
     "看简介",
@@ -176,6 +188,62 @@ TARGET_MARKERS = (
     "account sale",
     "selling account",
     "buy account",
+    # Illegal services (in scope since 2026-11-29). Compound forms only, same reason as
+    # the account markers: a bare 大麻/跑分/户籍 is ordinary talk in a technical group
+    # (benchmarks, hardware, household registration), so a single generic word must not
+    # carry the factor class. These feed the "target" class only — a profile ban still
+    # needs a second class, and the model must also name an enumerated category.
+    # Personal-data lookup / doxxing.
+    "开盒",
+    "查档",
+    "社工库",
+    "人肉搜索",
+    "人肉查询",
+    "查户籍",
+    "户籍查询",
+    "身份证查询",
+    "开房记录",
+    "定位找人",
+    "手机号定位",
+    "doxx",
+    "doxing",
+    # Payment channels / money laundering.
+    "四件套",
+    "卡池",
+    "跑分平台",
+    "跑分兼职",
+    "代收代付",
+    "水房",
+    "洗钱",
+    "usdt兑换",
+    "trc20兑换",
+    # Forged documents.
+    "假证",
+    "办证",
+    "代办证",
+    "代开发票",
+    "发票代开",
+    "刻章",
+    "假学历",
+    "假身份证",
+    "学历代办",
+    # Drugs.
+    "冰毒",
+    "麻古",
+    "摇头丸",
+    "氯胺酮",
+    "依托咪酯",
+    "上头电子烟",
+    "大麻烟",
+    "可卡因",
+    "神仙水",
+    # Stolen data / credentials.
+    "拖库",
+    "撞库",
+    "数据库出售",
+    "出售数据库",
+    "数据出售",
+    "账号库",
 )
 
 
@@ -675,8 +743,10 @@ class Bot:
                 result = {
                     "verdict": "clean",
                     "reason": (
-                        "Out of scope: only gambling, adult and account-trading "
-                        "advertising is acted on. "
+                        "Out of scope: only gambling, adult, account-trading and "
+                        "the enumerated illegal-service advertising (data lookup, "
+                        "payment channels, forged documents, drugs, stolen data) "
+                        "is acted on. "
                         + result["reason"]
                     )[:300],
                 }
