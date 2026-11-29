@@ -132,9 +132,79 @@ class BotTests(CaseFixture):
         self.assertFalse(self.tg.calls_for("sendMessage"))
         self.assertFalse(self.tg.calls_for("banChatMember"))
         self.assertIn("verdict=clean (category=other)", logs.output[-1])
-        self.assertIn("Out of scope: only gambling, adult and account-trading "
-                      "advertising is acted on. ",
+        self.assertIn("Out of scope: only gambling, adult, account-trading and "
+                      "the enumerated illegal-service advertising",
                       logs.output[-1])
+
+    def test_illegal_service_scope_is_a_closed_enumeration(self):
+        # Rynco, 2026-11-29: a catch-all for "anything unlawful somewhere" was refused;
+        # the family is these five categories. Adding one is a policy decision, so the
+        # set is pinned here and any change must update this assertion deliberately.
+        from bot import ILLEGAL_CATEGORIES, KNOWN_CATEGORIES, SCOPE_CATEGORIES
+        self.assertEqual(
+            ILLEGAL_CATEGORIES, {"doxx", "payments", "forged", "drugs", "leak"}
+        )
+        self.assertEqual(
+            SCOPE_CATEGORIES,
+            {"gambling", "adult", "account", "doxx", "payments", "forged",
+             "drugs", "leak"},
+        )
+        self.assertEqual(KNOWN_CATEGORIES, SCOPE_CATEGORIES | {"other"})
+
+    def test_illegal_service_promotion_in_own_message_bans(self):
+        # Promotion alone is enough: no price and no contact handle are required.
+        for category, text in (
+            ("doxx", "专业查档 开盒 户籍一把梭"),
+            ("payments", "四件套 卡池 代收代付 大量出货"),
+            ("forged", "办证 假学历 刻章 发票都行"),
+            ("drugs", "上头电子烟 有货"),
+            ("leak", "拖库数据 数据库出售"),
+        ):
+            with self.subTest(category=category):
+                self.tearDown()
+                self.setUp()
+                self.model.verdict = "spam"
+                self.model.category = category
+                with self.assertLogs("spam-bot", level="INFO") as logs:
+                    self.send(text=text)
+                self.assertEqual(self.case()["phase"], "banned")
+                self.assertTrue(self.tg.calls_for("banChatMember"))
+                self.assertIn(f"category={category}", logs.output[-1])
+
+    def test_illegal_service_from_media_only_still_bans(self):
+        # The case that opened this scope: an advertising sticker carries the pitch in
+        # pixels, so the message basis is the attached media, not readable text.
+        self.model.verdict = "spam"
+        self.model.category = "doxx"
+        sticker = {"file_id": "s", "is_animated": False, "is_video": False}
+        self.send(sticker=sticker)
+        self.assertEqual(self.case()["phase"], "banned")
+        self.assertTrue(self.tg.calls_for("banChatMember"))
+
+    def test_illegal_service_profile_needs_target_factor(self):
+        # The same two-signal rule as every other category: no in-scope wording in the
+        # profile means a member vote, never a ban.
+        self.model.verdict = "spam"
+        self.model.basis = "profile"
+        self.model.category = "doxx"
+        self.tg.chat["description"] = "看我简介 私聊"
+        with self.assertLogs("spam-bot", level="INFO") as logs:
+            self.send()
+        self.assertEqual(self.case()["phase"], "review")
+        self.assertIn("profile-factors=2", logs.output[-1])
+        self.assertFalse(self.tg.calls_for("banChatMember"))
+
+    def test_illegal_markers_are_a_target_factor(self):
+        from bot import profile_factors
+        self.assertIn(
+            "target", profile_factors({"description": "专业开盒 查档 联系我"})
+        )
+        self.assertIn(
+            "target", profile_factors({"description": "四件套 跑分平台 私聊"})
+        )
+        # A technical group's own vocabulary must not become the factor.
+        self.assertNotIn("target", profile_factors({"description": "手机跑分 80 万"}))
+        self.assertNotIn("target", profile_factors({"description": "讨论户籍迁移政策"}))
 
     def test_account_sale_message_bans(self):
         self.model.verdict = "spam"
