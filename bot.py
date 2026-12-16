@@ -38,7 +38,10 @@ ADMINS = {"creator", "administrator"}
 # false bans. A category outside this set can never ban; unknown categories are
 # capped at a member vote by the gate below.
 ILLEGAL_CATEGORIES = {"doxx", "payments", "forged", "drugs", "leak"}
-SCOPE_CATEGORIES = {"gambling", "adult", "account"} | ILLEGAL_CATEGORIES
+# Short-drama channel promotion joined the scope on 2026-12-16 (Rynco: 「头像和名字和简介
+# 有短剧推广嫌疑就算，如果很确定是推广号就直接干死」). It needs its own category: a
+# drama channel is neither gambling, adult, an account trade nor an illegal service.
+SCOPE_CATEGORIES = {"gambling", "adult", "account", "drama"} | ILLEGAL_CATEGORIES
 KNOWN_CATEGORIES = SCOPE_CATEGORIES | {"other"}
 # How long a ban/review notice accepts "not spam"; the notice expires with it.
 UNDO_WINDOW = 3 * 3600
@@ -58,13 +61,12 @@ COMMANDS = [
 # worse than leaving an old ad line behind. Message deletions are irreversible.
 DELETE_WINDOW = 10 * 60
 # Profile signals a ban may be corroborated with. Each class counts once, however many
-# of its markers match, and a profile-carried ban needs two different classes — the
-# model's words are never the gate (2026-09-22, case 9: the display name "Plus 猫猫 $270"
-# with an ordinary message was banned on an inference from the price alone). Rynco's
-# rule: spam in the sender's own message — text, caption, entities, attached media —
-# bans at once; otherwise at least two other factors must be present, including
-# gambling, adult, account-trading or illegal-service wording. Both paths require an
-# in-scope category.
+# of its markers match, and a profile-carried ban needs the profile itself to show an
+# advertisement — the model's words are never the gate (2026-09-22, case 9: the display
+# name "Plus 猫猫 $270" with an ordinary message was banned on an inference from the price
+# alone). Rynco's rule: spam in the sender's own message — text, caption, entities,
+# attached media — bans at once; otherwise the profile text must prove an ad shape
+# (see profile_ban). Both paths require an in-scope category.
 FUNNEL_MARKERS = (
     "看我简介",
     "看简介",
@@ -328,6 +330,44 @@ INVITE_MARKERS = (
     "来私信",
 )
 
+# Short-drama channel promotion (Rynco, 2026-12-16: 「头像和名字和简介有短剧推广嫌疑就算，
+# 如果很确定是推广号就直接干死」). The promo shape is the drama wording itself
+# (短剧 / 剧荒 / 追剧) plus a way to reach the channel (电报搜 X, 追《…》, 免费看全集,
+# a handle in the bio or the avatar). The wording is a class of its own, so a
+# profile-carried drama verdict can ban with one other class and no message content.
+DRAMA_MARKERS = (
+    "短剧",
+    "短劇",
+    "剧荒",
+    "劇荒",
+    "追剧",
+    "追劇",
+    "看剧",
+    "看劇",
+    "爽剧",
+    "热播剧",
+)
+DRAMA_FUNNEL_PATTERN = re.compile(
+    r"电报搜|电报搜索|tg\s*搜|telegram\s*搜|搜\s*.{1,12}?追|追\s*[《〈「【]"
+    r"|免费看|看全集|全集免费|全集在线|短剧频道"
+)
+# A profile that is an ad by itself (Rynco, 2026-12-16: a gambling-promo account whose
+# display name is ordinary, avatar "KK8.to 注册即送1888U", bio "官网 kk8.to 领取豪华礼品，
+# 你敢来我敢送"). The model still names the category by what the site/claim is; the
+# code verifies the ad shape: a site address beside promo wording, or a claim/giveaway
+# phrase only an advertisement uses. A bare domain or a generic word proves nothing.
+SITE_PATTERN = re.compile(
+    r"(?:https?://|www\.)\S+"
+    r"|\b[a-z0-9][a-z0-9-]{1,30}\."
+    r"(?:com|net|org|to|vip|cc|top|xyz|app|io|co|me|site|online|club|live|fun|win)\b",
+    re.IGNORECASE,
+)
+PROMO_PATTERN = re.compile(
+    r"领取.{0,6}(?:礼品|豪礼|奖励|福利|红包|彩金)"
+    r"|豪华礼品|豪礼|领豪礼|注册即送|注册送|即送\s*\d|首存|彩金|返水|返利"
+    r"|免费领|免费送|抽奖|送\s*\d+\s*(?:[uU]|元|块)"
+)
+
 def profile_factors(profile):
     """Independent profile signals a ban may be corroborated with."""
     text = profile_text(profile)
@@ -344,7 +384,34 @@ def profile_factors(profile):
         factors.add("invite")
     if COMMERCIAL_PATTERN.search(text):
         factors.add("commercial")
+    if any(marker in text for marker in DRAMA_MARKERS):
+        factors.add("drama")
+    if DRAMA_FUNNEL_PATTERN.search(text):
+        factors.add("funnel")
+    if SITE_PATTERN.search(text):
+        factors.add("site")
+    if PROMO_PATTERN.search(text):
+        factors.add("promo")
     return factors
+
+
+def profile_ban(factors):
+    """Profile text that proves an advertisement, given the model named the category.
+
+    The baseline (2026-09-22) is in-scope wording plus a second class. Added
+    2026-12-16: short-drama wording is in-scope wording of its own (with a second
+    class), and a claim/giveaway phrase only an ad uses (「领取豪华礼品」) or a site
+    address beside promo wording proves the ad without a keyword in scope.
+    """
+    if "target" in factors and len(factors) >= 2:
+        return True
+    if "drama" in factors and len(factors) >= 2:
+        return True
+    if "promo" in factors:
+        return True
+    return "site" in factors and bool(
+        factors & {"commercial", "offer", "contact", "funnel", "promo"}
+    )
 
 
 def database(path):
@@ -760,7 +827,7 @@ class Bot:
                 }
             elif result["verdict"] == "spam" and not (
                 basis == "message"
-                or (basis == "profile" and len(factors) >= 2 and "target" in factors)
+                or (basis == "profile" and profile_ban(factors))
             ):
                 downgrade = (
                     "profile-factors=%d" % len(factors)
@@ -771,8 +838,9 @@ class Bot:
                     "verdict": "suspicious",
                     "reason": (
                         "An automatic ban needs solicitation in the sender's own "
-                        "message, or two profile signals including in-scope wording; "
-                        "this evidence only flags a vote. " + result["reason"]
+                        "message, or a profile that itself advertises something "
+                        "(in-scope wording, a short-drama promo, or a site/claim "
+                        "ad); this evidence only flags a vote. " + result["reason"]
                     )[:300],
                 }
             # An inspection gap is not evidence: content nobody could fetch or decode
