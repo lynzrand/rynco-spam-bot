@@ -146,10 +146,66 @@ class BotTests(CaseFixture):
         )
         self.assertEqual(
             SCOPE_CATEGORIES,
-            {"gambling", "adult", "account", "doxx", "payments", "forged",
+            {"gambling", "adult", "account", "drama", "doxx", "payments", "forged",
              "drugs", "leak"},
         )
         self.assertEqual(KNOWN_CATEGORIES, SCOPE_CATEGORIES | {"other"})
+
+    def test_drama_profile_promo_bans(self):
+        # Rynco, 2026-12-16: a short-drama promo account is spam from its profile alone
+        # (头像 / 名字 / 简介), not merely a member vote.
+        self.model.verdict = "spam"
+        self.model.basis = "profile"
+        self.model.category = "drama"
+        self.tg.chat["description"] = (
+            "最近剧荒被救活了，电报搜 牛牛 追《东南亚风云》根本停不下来"
+        )
+        self.send()
+        self.assertEqual(self.case()["phase"], "banned")
+        self.assertTrue(self.tg.calls_for("banChatMember"))
+
+    def test_drama_taste_without_promo_stays_at_a_vote(self):
+        # Liking dramas is ordinary talk: one profile class only.
+        self.model.verdict = "spam"
+        self.model.basis = "profile"
+        self.model.category = "drama"
+        self.tg.chat["description"] = "最近剧荒"
+        with self.assertLogs("spam-bot", level="INFO") as logs:
+            self.send()
+        self.assertEqual(self.case()["phase"], "review")
+        self.assertIn("profile-factors=1", logs.output[-1])
+        self.assertFalse(self.tg.calls_for("banChatMember"))
+
+    def test_drama_wording_and_funnel_are_profile_classes(self):
+        from bot import profile_factors
+        self.assertEqual(profile_factors({"description": "最近剧荒"}), {"drama"})
+        factors = profile_factors(
+            {"description": "短剧频道 电报搜 追《东南亚风云》"}
+        )
+        self.assertTrue({"drama", "funnel"} <= factors, factors)
+        # A short-drama channel in the display name counts the same way.
+        self.assertIn("drama", profile_factors({"first_name": "牛牛短剧"}))
+
+    def test_gambling_site_bio_bans_with_ordinary_name(self):
+        # Rynco, 2026-12-16: 名字没问题，头像和/或简介是赌博网站（或「领取豪华礼品」这类）就算。
+        self.model.verdict = "spam"
+        self.model.basis = "profile"
+        self.model.category = "gambling"
+        self.tg.chat["description"] = "官网 kk8.to 领取豪华礼品，你敢来我敢送"
+        self.send(**{"from": {"id": 42, "first_name": "海边吹晚风"}})
+        self.assertEqual(self.case()["phase"], "banned")
+        self.assertTrue(self.tg.calls_for("banChatMember"))
+
+    def test_claim_phrase_alone_is_ad_text(self):
+        from bot import profile_factors, profile_ban
+        factors = profile_factors({"description": "领取豪华礼品"})
+        self.assertIn("promo", factors)
+        self.assertTrue(profile_ban(factors))
+        self.assertTrue(profile_ban(profile_factors({"description": "官网 kk8.to 领取豪华礼品"})))
+        # A bare domain or a bio that is just a nickname is not an ad.
+        self.assertEqual(profile_factors({"description": "我的博客 example.com"}), {"site"})
+        self.assertFalse(profile_ban(profile_factors({"description": "我的博客 example.com"})))
+        self.assertFalse(profile_ban(profile_factors({"first_name": "Plus 猫猫", "last_name": "$270"})))
 
     def test_illegal_service_promotion_in_own_message_bans(self):
         # Promotion alone is enough: no price and no contact handle are required.
