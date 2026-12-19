@@ -492,6 +492,14 @@ def is_member(member):
     )
 
 
+def is_moderator(member):
+    """The same people who may undo: a creator, or an admin who can restrict."""
+    return member["status"] == "creator" or (
+        member["status"] == "administrator"
+        and bool(member.get("can_restrict_members"))
+    )
+
+
 # Context window handed to the classifier (Rynco, 2026-11-15): a verdict on one message
 # is easier with a short stretch of what was being said around it — whether the sender's
 # own words are addressed to the group or dropped cold into it. Bounded twice, by count
@@ -1043,13 +1051,7 @@ class Bot:
             return
         membership = self.member(case["chat"], voter["id"])
         if choice == "undo":
-            if not (
-                membership["status"] == "creator"
-                or (
-                    membership["status"] == "administrator"
-                    and membership.get("can_restrict_members")
-                )
-            ):
+            if not is_moderator(membership):
                 answer("A moderator with ban permissions must undo this decision.")
                 return
             if (
@@ -1079,11 +1081,13 @@ class Bot:
         ):
             answer("The undo window has closed.")
             return
-        inserted, _ = self.cast(case, voter["id"], choice)
+        inserted, _ = self.cast(
+            case, voter["id"], choice, is_moderator(membership)
+        )
         answer("Vote recorded." if inserted else "You have already voted.")
 
-    def cast(self, case, voter, choice):
-        """One immutable vote per member; the third decides the case."""
+    def cast(self, case, voter, choice, decisive=False):
+        """One immutable vote per member; the third decides, a moderator decides."""
         with self.db:
             inserted = self.db.execute(
                 "INSERT OR IGNORE INTO votes VALUES (?,?,?)",
@@ -1094,7 +1098,7 @@ class Bot:
                 (case["id"], choice),
             ).fetchone()[0]
             phase = case["phase"]
-            if count >= DECISIVE_VOTES:
+            if decisive or count >= DECISIVE_VOTES:
                 phase = (
                     "restore"
                     if case["phase"] == "banned"
@@ -1145,7 +1149,8 @@ class Bot:
         if subject == "user:" + str(reporter["id"]):
             self.tell(chat, command, "You cannot report your own message.")
             return
-        if not is_member(self.member(chat, reporter["id"])):
+        membership = self.member(chat, reporter["id"])
+        if not is_member(membership):
             self.tell(chat, command, "Only current group members can report.")
             return
         if kind == "user":
@@ -1207,15 +1212,20 @@ class Bot:
             case = self.db.execute(
                 "SELECT * FROM cases WHERE id=?", (case_id,)
             ).fetchone()
-        inserted, count = self.cast(case, reporter["id"], "spam")
+        inserted, count = self.cast(
+            case, reporter["id"], "spam", is_moderator(membership)
+        )
         if not inserted:
             self.tell(chat, command, "You have already endorsed this case.")
             return
+        if is_moderator(membership):
+            note = "reported by a moderator; enforced at once."
+        else:
+            note = f"{count} of {DECISIVE_VOTES} endorsements."
         self.tell(
             chat,
             command,
-            f"Report filed against {subject} (case {case['id']}): "
-            f"{count} of {DECISIVE_VOTES} endorsements.",
+            f"Report filed against {subject} (case {case['id']}): {note}",
         )
 
     def menu(self):
@@ -1354,14 +1364,15 @@ class Bot:
                     f"Reported by a member: {label}\n{case['reason']}\n"
                     f"The report counts as the first of {DECISIVE_VOTES} endorsements; "
                     f"{DECISIVE_VOTES} ban this identity and a moderator can undo within "
-                    f"{UNDO_WINDOW // 3600} hours.\n"
+                    f"{UNDO_WINDOW // 3600} hours. A moderator's vote decides at once.\n"
                     f"agree: {counts.get('spam', 0)} | not spam: {counts.get('clean', 0)}"
                 )
                 buttons = [[button("agree", "spam"), button("not spam", "clean")]]
             else:
                 text = (
                     f"Suspected spam: {label}\n{case['reason']}\n"
-                    f"First to {DECISIVE_VOTES} distinct member votes wins.\n"
+                    f"First to {DECISIVE_VOTES} distinct member votes wins; "
+                    f"a moderator's vote decides at once.\n"
                     f"spam: {counts.get('spam', 0)} | not spam: {counts.get('clean', 0)}"
                 )
                 buttons = [[button("spam", "spam"), button("not spam", "clean")]]

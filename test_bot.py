@@ -890,6 +890,32 @@ class BotTests(CaseFixture):
         self.send(2)
         self.assertEqual(self.case()["phase"], "banned")
 
+    def test_moderator_vote_decides_the_review_at_once(self):
+        self.model.verdict = "suspicious"
+        self.send()
+        # An administrator without the ban permission is an ordinary voter.
+        self.tg.members[7] = {"status": "administrator"}
+        self.vote(7, "spam")
+        self.assertEqual(self.case()["phase"], "review")
+        self.tg.members[8] = {
+            "status": "administrator",
+            "can_restrict_members": True,
+        }
+        self.vote(8, "spam")
+        self.assertEqual(self.case()["phase"], "banned")
+        self.assertEqual(len(self.tg.calls_for("banChatMember")), 1)
+
+    def test_moderator_not_spam_vote_closes_the_review_without_a_ban(self):
+        self.model.verdict = "suspicious"
+        self.send()
+        self.tg.members[7] = {"status": "creator"}
+        self.vote(7, "clean")
+        self.assertEqual(self.case()["phase"], "clean")
+        self.assertFalse(self.tg.calls_for("banChatMember"))
+        self.assertEqual(
+            self.db.execute("SELECT count(*) FROM votes").fetchone()[0], 1
+        )
+
     def test_self_nonmember_and_wrong_message_votes_are_rejected(self):
         self.model.verdict = "suspicious"
         self.send()
@@ -1318,6 +1344,21 @@ class BotTests(CaseFixture):
         self.vote(8, "spam")
         self.assertEqual(self.case()["phase"], "banned")
         self.assertEqual(self.tg.calls_for("banChatMember")[0]["user_id"], 84)
+
+    def test_moderator_report_bans_the_identity_at_once(self):
+        target = self.send(1, **{"from": self.STRANGER})
+        self.tg.members[501] = {"status": "creator"}
+        self.report_command(
+            501, target=target, reporter={"id": 501, "first_name": "Mod"}
+        )
+        self.assertEqual(self.case()["phase"], "banned")
+        self.assertEqual(self.tg.calls_for("banChatMember")[0]["user_id"], 84)
+        self.assertTrue(
+            any(
+                "enforced at once" in call["text"]
+                for call in self.tg.calls_for("sendMessage")
+            )
+        )
 
     def test_reporter_cannot_endorse_the_same_case_twice(self):
         target = self.send(1, **{"from": self.STRANGER})
