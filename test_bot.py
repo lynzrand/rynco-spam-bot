@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from api import APIError, Classifier
+from api import APIError, Classifier, classifier_fallbacks
 from bot import UNDO_WINDOW, Bot, database, identity
 
 CHAT = -100123
@@ -1593,6 +1593,116 @@ class ClassifierTests(unittest.TestCase):
             }]},
         ):
             self.assertEqual(client.classify({}, [])["category"], "")
+
+    def test_provider_failure_falls_back_to_next_provider(self):
+        client = Classifier(
+            "https://primary.invalid/v1",
+            "primary-key",
+            "primary-model",
+            "Discussion",
+            fallbacks=[
+                {
+                    "base_url": "https://fallback.invalid/api",
+                    "api_key": "fallback-key",
+                    "model": "fallback-model",
+                }
+            ],
+        )
+        completion = {
+            "choices": [
+                {
+                    "finish_reason": "stop",
+                    "message": {
+                        "content": json.dumps(
+                            {"verdict": "clean", "reason": "ok", "category": "other"}
+                        )
+                    },
+                }
+            ]
+        }
+        with patch(
+            "api.request_json", side_effect=[APIError("Classifier", 402), completion]
+        ) as request, self.assertLogs("api", level="WARNING") as logs:
+            self.assertEqual(client.classify({}, [])["verdict"], "clean")
+        self.assertEqual(request.call_count, 2)
+        self.assertEqual(client.served_by, "fallback-model")
+        first, second = request.call_args_list
+        self.assertEqual(first.args[0], "https://primary.invalid/v1/chat/completions")
+        self.assertEqual(second.args[0], "https://fallback.invalid/api/chat/completions")
+        self.assertEqual(second.args[1]["model"], "fallback-model")
+        self.assertEqual(second.args[2]["Authorization"], "Bearer fallback-key")
+        self.assertIn("trying fallback fallback-model", logs.output[0])
+
+    def test_primary_success_never_touches_fallbacks(self):
+        client = Classifier(
+            "https://primary.invalid/v1",
+            "primary-key",
+            "primary-model",
+            "Discussion",
+            fallbacks=[
+                {"base_url": "https://b.invalid", "api_key": "k", "model": "m"}
+            ],
+        )
+        completion = {
+            "choices": [
+                {"finish_reason": "stop", "message": {"content": '{"verdict":"clean","reason":"x"}'}}
+            ]
+        }
+        with patch("api.request_json", return_value=completion) as request:
+            client.classify({}, [])
+        self.assertEqual(request.call_count, 1)
+        self.assertEqual(client.served_by, "primary-model")
+
+    def test_all_providers_failing_raises_the_last_error(self):
+        client = Classifier(
+            "https://primary.invalid/v1",
+            "k1",
+            "m1",
+            "Discussion",
+            fallbacks=[{"base_url": "https://b.invalid", "api_key": "k2", "model": "m2"}],
+        )
+        with patch(
+            "api.request_json",
+            side_effect=[APIError("Classifier", 402), APIError("Classifier", 429)],
+        ) as request, self.assertLogs("api", level="WARNING"):
+            with self.assertRaises(APIError) as caught:
+                client.classify({}, [])
+        self.assertEqual(caught.exception.code, 429)
+        self.assertEqual(request.call_count, 2)
+        self.assertIsNone(client.served_by)
+
+    def test_opencode_session_header_only_sent_to_the_opencode_gateway(self):
+        completion = {
+            "choices": [
+                {"finish_reason": "stop", "message": {"content": '{"verdict":"clean","reason":"x"}'}}
+            ]
+        }
+        for base_url, expected in (
+            ("https://opencode.ai/zen/go/v1", True),
+            ("https://openrouter.ai/api/v1", False),
+            ("https://api.deepseek.com", False),
+        ):
+            client = Classifier(base_url, "k", "m", "c")
+            with self.subTest(base_url=base_url), patch(
+                "api.request_json", return_value=completion
+            ) as request:
+                client.classify({}, [])
+            headers = request.call_args.args[2]
+            self.assertEqual("x-opencode-session" in headers, expected)
+
+    def test_classifier_fallbacks_parsing(self):
+        self.assertEqual(classifier_fallbacks(""), [])
+        self.assertEqual(classifier_fallbacks(None), [])
+        good = [{"base_url": "https://b", "api_key": "k", "model": "m"}]
+        self.assertEqual(classifier_fallbacks(json.dumps(good)), good)
+        for raw in (
+            "not json",
+            "{}",
+            '[{"base_url":"https://b"}]',
+            '[{"base_url":" ","api_key":"k","model":"m"}]',
+        ):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                classifier_fallbacks(raw)
 
 
 class NoticeExpiryTests(CaseFixture):

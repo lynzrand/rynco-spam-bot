@@ -8,6 +8,13 @@ The configured provider is **DeepSeek 4.1 Flash on OpenCode Go**:
 Classifier requests explicitly set `reasoning_effort: low`, using DeepSeek's
 [documented thinking control](https://api-docs.deepseek.com/guides/thinking_mode/).
 
+`OPENAI_FALLBACKS` adds an ordered provider chain after the primary: a JSON list of
+`{"base_url", "api_key", "model"}` objects in `.env`. Any `APIError` — HTTP error,
+exhausted quota, network failure or an invalid response — moves on to the next
+provider (the switch is logged at WARNING), and the `Decision` line records which
+model answered as `model=`. Only when every provider fails is the event treated as
+unclassifiable (pass as clean, logged), as before.
+
 ## Run
 
 1. Create a dedicated bot with BotFather. Add it as an administrator to each target
@@ -32,9 +39,10 @@ Use one process and one database per bot token. Startup checks permissions and
 refuses an existing webhook. Ctrl-C stops it.
 Use a test group first; automatic spam verdicts really ban and delete messages.
 
-`rynco-spam-bot.service` is a user systemd unit for Camellia. It uses the private
-`.env`, the host Python interpreter, and the existing HTTP proxy. The host's resident
-assistant installs/enables it; inspect it with
+`rynco-spam-bot.service` is a user systemd unit for the host that runs the bot
+(currently `nagisa.rynco.me`, user `nanobot`: Python and the media tools come from
+that user's nix profile, and egress is direct — the earlier Camellia deployment used
+the HTTP proxy and is retired). It uses the private `.env`; inspect it with
 `systemctl --user status rynco-spam-bot.service` and
 `journalctl --user -u rynco-spam-bot.service`. Do not run a second polling process
 while the service is active.
@@ -44,7 +52,8 @@ identifies itself honestly as `rynco-spam-bot/0.1` and sends a session ID. API
 acceptance does not establish that sustained moderation traffic is supported under
 that subscription. The endpoint, API key, and model can all be changed without code.
 The provider must accept image data URLs, JSON mode (`response_format: json_object`),
-and Chat Completions responses. There is no silent fallback to another paid provider.
+and Chat Completions responses. Failures are not silent: the decision log carries the
+answering `model=` and a provider switch is logged at WARNING (see `OPENAI_FALLBACKS`).
 
 ## Behavior
 
@@ -78,7 +87,7 @@ without `?start=`, a non-bot link, or a link beside any text keeps the normal pa
 endorsements**, so two more current members ban the identity; three *not spam*
 endorsements close the case without a ban. The ban then takes the normal path: no
 `revoke_messages`, deletions limited to the last ten minutes (the reported message is
-included even if the bot never observed it), and the same 5-hour moderator **undo**.
+included even if the bot never observed it), and the same 3-hour moderator **undo**.
 The classifier is not consulted — a manual report is the members' judgment, so the
 in-scope category gate does not apply to it. `/report` is published in the bot's
 command menu on every start (`setMyCommands`); a failed registration is logged and

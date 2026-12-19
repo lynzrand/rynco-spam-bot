@@ -2,10 +2,13 @@
 
 import base64
 import json
+import logging
 import urllib.error
 import urllib.request
 import uuid
 from pathlib import Path
+
+LOG = logging.getLogger(__name__)
 
 
 class APIError(Exception):
@@ -98,10 +101,29 @@ def image_data(data):
 
 
 class Classifier:
-    def __init__(self, base_url, key, model, context):
-        self.url = base_url.rstrip("/") + "/chat/completions"
-        self.key, self.model, self.context = key, model, context
+    """Chat Completions classifier with an ordered provider fallback chain.
+
+    The primary provider is tried first; on any APIError (HTTP error, quota,
+    network failure, invalid response) the next provider in line is tried, so
+    one exhausted key or dead vendor does not silence moderation. The model
+    that answered is kept in ``served_by`` for the decision log.
+    """
+
+    def __init__(self, base_url, key, model, context, fallbacks=()):
+        self.providers = [
+            {"base_url": base_url, "key": key, "model": model},
+            *(
+                {
+                    "base_url": item["base_url"],
+                    "key": item["api_key"],
+                    "model": item["model"],
+                }
+                for item in fallbacks
+            ),
+        ]
+        self.context = context
         self.prompt = Path(__file__).with_name("system_prompt.txt").read_text()
+        self.served_by = None
 
     def classify(self, evidence, images):
         content = [{"type": "text", "text": json.dumps(evidence, ensure_ascii=False)}]
@@ -112,10 +134,38 @@ class Classifier:
                     {"type": "image_url", "image_url": {"url": data}},
                 ]
             )
+        last = None
+        for index, provider in enumerate(self.providers):
+            try:
+                result = self._request(provider, content)
+            except APIError as exc:
+                last = exc
+                if index + 1 < len(self.providers):
+                    LOG.warning(
+                        "Classifier provider %d/%d (%s) failed: %s; trying fallback %s",
+                        index + 1,
+                        len(self.providers),
+                        provider["model"],
+                        exc,
+                        self.providers[index + 1]["model"],
+                    )
+            else:
+                self.served_by = provider["model"]
+                return result
+        raise last
+
+    def _request(self, provider, content):
+        headers = {
+            "Authorization": "Bearer " + provider["key"],
+            "User-Agent": "rynco-spam-bot/0.1",
+        }
+        if "opencode.ai" in provider["base_url"]:
+            # OpenCode's gateway rejects requests without a stable session id.
+            headers["x-opencode-session"] = str(uuid.uuid4())
         result = request_json(
-            self.url,
+            provider["base_url"].rstrip("/") + "/chat/completions",
             {
-                "model": self.model,
+                "model": provider["model"],
                 "reasoning_effort": "low",
                 "messages": [
                     {"role": "system", "content": self.prompt},
@@ -124,11 +174,7 @@ class Classifier:
                 ],
                 "response_format": {"type": "json_object"},
             },
-            {
-                "Authorization": "Bearer " + self.key,
-                "User-Agent": "rynco-spam-bot/0.1",
-                "x-opencode-session": str(uuid.uuid4()),
-            },
+            headers,
             service="Classifier",
         )
         try:
@@ -160,3 +206,26 @@ class Classifier:
             }
         except (KeyError, IndexError, TypeError, ValueError):
             raise APIError("Invalid classifier response") from None
+
+
+def classifier_fallbacks(raw):
+    """Parse OPENAI_FALLBACKS: a JSON list of {base_url, api_key, model}."""
+    if raw is None or not raw.strip():
+        return []
+    try:
+        items = json.loads(raw)
+    except ValueError:
+        raise ValueError("OPENAI_FALLBACKS is not valid JSON") from None
+    if not isinstance(items, list):
+        raise ValueError("OPENAI_FALLBACKS must be a JSON list")
+    fallbacks = []
+    for item in items:
+        if not isinstance(item, dict) or not all(
+            isinstance(item.get(key), str) and item.get(key).strip()
+            for key in ("base_url", "api_key", "model")
+        ):
+            raise ValueError(
+                "Each OPENAI_FALLBACKS entry needs base_url, api_key and model"
+            )
+        fallbacks.append(item)
+    return fallbacks

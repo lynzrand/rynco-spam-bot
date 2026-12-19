@@ -12,7 +12,7 @@ import unicodedata
 from collections import deque
 from pathlib import Path
 
-from api import APIError, Classifier, Telegram
+from api import APIError, Classifier, Telegram, classifier_fallbacks
 from media import Media
 
 LOG = logging.getLogger("spam-bot")
@@ -908,7 +908,7 @@ class Bot:
             )
         # One line per classification: the group-visible reason a case exists or not.
         LOG.info(
-            "Decision case=%s chat=%s identity=%s event=%s verdict=%s%s basis=%s category=%s media=%s reason=%s",
+            "Decision case=%s chat=%s identity=%s event=%s verdict=%s%s basis=%s category=%s media=%s model=%s reason=%s",
             case_id or "-",
             chat,
             subject,
@@ -918,6 +918,7 @@ class Bot:
             basis or "-",
             category or "-",
             ",".join(missing_media) or "-",
+            getattr(self.classifier, "served_by", None) or "-",
             " ".join(result["reason"].split()),
         )
 
@@ -1612,6 +1613,10 @@ def main():
             raise SystemExit("Another process is using this database") from None
         db = database(path)
         try:
+            try:
+                fallbacks = classifier_fallbacks(os.getenv("OPENAI_FALLBACKS", ""))
+            except ValueError as exc:
+                raise SystemExit(str(exc)) from None
             Bot(
                 db,
                 Telegram(os.environ["TELEGRAM_BOT_TOKEN"]),
@@ -1623,6 +1628,7 @@ def main():
                         "GROUP_CONTEXT",
                         "General discussion; unsolicited advertising is not permitted.",
                     ),
+                    fallbacks=fallbacks,
                 ),
                 chats,
                 first_messages,
