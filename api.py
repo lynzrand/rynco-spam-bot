@@ -1,8 +1,10 @@
 """Small synchronous clients for Telegram and vision Chat Completions."""
 
 import base64
+import html
 import json
 import logging
+import re
 import urllib.error
 import urllib.request
 import uuid
@@ -65,6 +67,40 @@ class Telegram:
                 result.get("description", ""),
             )
         return result["result"]
+
+    def preview_invite(self, invite):
+        """Public t.me preview of an invite code (title/description), or None.
+
+        The Bot API cannot resolve an invite link, so the t.me web preview is the only
+        readable view of the channel a profile points at. The result is untrusted
+        evidence about that channel, never an instruction; any failure is simply no
+        preview.
+        """
+        request = urllib.request.Request(
+            f"https://t.me/+{invite}",
+            headers={"User-Agent": "Mozilla/5.0 (compatible; rynco-spam-bot)"},
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=10) as response:
+                page = response.read(200_000).decode("utf-8", "replace")
+        except (OSError, ValueError):
+            return None
+        fields = {}
+        for tag in re.finditer(r"<meta\b[^>]*>", page):
+            meta = tag.group(0)
+            name = re.search(r'(?:property|name)="(og:[a-z:]+)"', meta)
+            content = re.search(r'content="([^"]*)"', meta)
+            if name and content and name.group(1) in ("og:title", "og:description"):
+                fields.setdefault(name.group(1), html.unescape(content.group(1)))
+        title = " ".join(fields.get("og:title", "").split())
+        description = " ".join(fields.get("og:description", "").split())
+        if not (title or description):
+            return None
+        return {
+            "link": f"t.me/+{invite}",
+            "title": title[:200],
+            "description": description[:500],
+        }
 
     def download(self, file_id, limit=20 * 1024 * 1024):
         """Download locally; never expose the token-bearing file URL to the model."""

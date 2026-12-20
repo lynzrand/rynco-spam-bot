@@ -22,6 +22,8 @@ class FakeTelegram:
         self.sequence = 1000
         self.photos = []
         self.bios = {}
+        self.invites = {}
+        self.invite_calls = []
         self.chat = {"description": "Discussion", "type": "supergroup"}
 
     def call(self, method, **params):
@@ -45,6 +47,10 @@ class FakeTelegram:
         if "image" in self.failures:
             raise self.failures["image"]
         return "data:image/png;base64," + file_id
+
+    def preview_invite(self, invite):
+        self.invite_calls.append(invite)
+        return self.invites.get(invite)
 
     def calls_for(self, method):
         return [params for name, params in self.calls if name == method]
@@ -1479,6 +1485,78 @@ class BotTests(CaseFixture):
         )
         self.assertIsNone(self.case())
         self.assertFalse(self.tg.calls_for("sendMessage"))
+
+    def test_invite_preview_reaches_the_classifier_once(self):
+        # A profile bio that only points at t.me/+code is opaque; the t.me preview is
+        # the one readable view of what the channel is (2026-12-20: three accounts
+        # pointing at the same "Eva | Exclusive Sanctuary" adult funnel).
+        self.tg.invites["C5tAm1GezsYzNDcy"] = {
+            "link": "t.me/+C5tAm1GezsYzNDcy",
+            "title": "Eva | Exclusive Sanctuary",
+            "description": "Unfiltered polaroids, velvet nights & uncensored vaults",
+        }
+        self.tg.bios[61] = "Dark tarot & velvet nights \U0001f5a4 t.me/+C5tAm1GezsYzNDcy"
+        self.model.verdict, self.model.category = "clean", "other"
+        self.send(1, **{"from": {"id": 61, "first_name": "Gianna"}})
+        evidence = self.model.calls[-1][0]
+        self.assertEqual(evidence["invite_previews"][0]["title"], "Eva | Exclusive Sanctuary")
+        self.assertEqual(self.tg.invite_calls, ["C5tAm1GezsYzNDcy"])
+        self.send(2, **{"from": {"id": 61, "first_name": "Gianna"}})
+        self.assertEqual(len(self.tg.invite_calls), 1)
+
+    def test_invite_preview_text_counts_for_the_profile_gate(self):
+        # The Eva adult funnel: the bio only carries an invite link, and the
+        # preview's "VIP Access" plus a site address is what proves the ad shape
+        # to the deterministic gate.
+        self.tg.invites["C5tAm1GezsYzNDcy"] = {
+            "link": "t.me/+C5tAm1GezsYzNDcy",
+            "title": "Eva | Exclusive Sanctuary",
+            "description": "Unfiltered polaroids, velvet nights & uncensored vaults; VIP Access: https://app.lava.top/products/x",
+        }
+        self.tg.bios[63] = "Dark tarot & velvet nights \U0001f5a4 t.me/+C5tAm1GezsYzNDcy"
+        self.model.verdict, self.model.basis, self.model.category = (
+            "spam",
+            "profile",
+            "adult",
+        )
+        self.send(1, **{"from": {"id": 63, "first_name": "Gianna"}})
+        self.assertEqual(self.case()["phase"], "banned")
+
+    def test_invite_preview_failure_is_omitted_not_an_error(self):
+        self.tg.bios[62] = "home base t.me/+NotARealCode123"
+        self.model.verdict, self.model.category = "clean", "other"
+        self.send(1, **{"from": {"id": 62, "first_name": "Quiet"}})
+        self.assertNotIn("invite_previews", self.model.calls[-1][0])
+
+    def test_profile_gate_recovers_a_missing_basis(self):
+        # Case 28 (2026-12-19): the model said spam with category drama but left basis
+        # empty; the code downgraded it to a vote that expired, and the same account
+        # had to be caught again on its next message. When the profile itself passes
+        # the deterministic gate, the missing marker must not lose the ban.
+        self.model.verdict, self.model.basis, self.model.category = "spam", "", "drama"
+        self.tg.chat["description"] = (
+            "最近剧荒被救活了，电报搜 牛牛 追《东南亚风云》根本停不下来"
+        )
+        with self.assertLogs("spam-bot", level="INFO") as logs:
+            self.send()
+        self.assertEqual(self.case()["phase"], "banned")
+        self.assertIn("basis=profile-inferred", logs.output[-1])
+
+    def test_missing_basis_without_profile_gate_stays_a_vote(self):
+        self.model.verdict, self.model.basis, self.model.category = "spam", "", "gambling"
+        self.tg.chat["description"] = "hello"
+        self.send()
+        self.assertEqual(self.case()["phase"], "review")
+
+    def test_decision_snapshot_is_stored_for_review(self):
+        self.model.verdict, self.model.category = "clean", "other"
+        self.send(1, text="今天的代码写完了")
+        row = self.db.execute("SELECT * FROM decisions ORDER BY id DESC LIMIT 1").fetchone()
+        self.assertEqual(row["verdict"], "clean")
+        self.assertEqual(row["category"], "other")
+        snapshot = json.loads(row["snapshot"])
+        self.assertEqual(snapshot["message"]["text"], "今天的代码写完了")
+        self.assertNotIn("recent_conversation", snapshot)
 
 
 class ClassifierTests(unittest.TestCase):

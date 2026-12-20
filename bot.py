@@ -312,6 +312,15 @@ def referral_funnel(text):
     return payload
 
 
+# A private-channel invite in a profile (t.me/+code or t.me/joinchat/code). The code is
+# case-sensitive, so it is scanned from the raw text, never from the normalised one.
+INVITE_LINK = re.compile(
+    r"(?:https?://)?(?:www\.)?t(?:elegram)?\.me/(?:\+|joinchat/)([A-Za-z0-9_-]{8,64})",
+    re.IGNORECASE,
+)
+INVITE_PREVIEW_LIMIT = 2
+
+
 # A private-contact invitation is itself the promotional element (Rynco's scope lock
 # counts an invite alongside a handle, link, QR or price), so a profile that only says
 # "write to me in private" is ad-shaped even when it names no product. It is one factor
@@ -395,6 +404,26 @@ def profile_factors(profile):
     return factors
 
 
+def profile_signals(evidence):
+    """The profile text the factor gate checks, invite previews included.
+
+    An invite link in the bio is opaque to the text gate; the public channel
+    preview fetched for the classifier is the very promotion the profile points
+    at, so its title/description counts as profile wording too (2026-12-20: the
+    "Eva | Exclusive Sanctuary" adult-funnel profiles carried only an invite
+    link, and the preview's "VIP Access" plus a site address proves the ad
+    shape).
+    """
+    signals = dict(evidence["profile"])
+    previews = evidence.get("invite_previews")
+    if previews:
+        signals["invite_preview"] = " ".join(
+            f"{item.get('title', '')} {item.get('description', '')}"
+            for item in previews
+        )
+    return signals
+
+
 def profile_ban(factors):
     """Profile text that proves an advertisement, given the model named the category.
 
@@ -448,6 +477,13 @@ def database(path):
             case_id INTEGER, voter INTEGER, choice TEXT,
             PRIMARY KEY(case_id, voter)
         );
+        CREATE TABLE IF NOT EXISTS decisions (
+            id INTEGER PRIMARY KEY, chat INTEGER, identity TEXT, event TEXT,
+            created REAL, verdict TEXT, downgrade TEXT, category TEXT, basis TEXT,
+            model TEXT, reason TEXT, snapshot TEXT
+        );
+        CREATE INDEX IF NOT EXISTS decision_identity
+            ON decisions(chat, identity, created);
     """)
     # Preserve the existing message budget when upgrading the deployed database.
     if "counted" not in {
@@ -515,6 +551,7 @@ class Bot:
         self.chats, self.first_messages = set(chats), first_messages
         self.media = Media(telegram)
         self.recent = {}  # chat -> deque of {date, identity, name, kind, text}
+        self.invite_cache = {}  # invite code -> preview dict or None (process lifetime)
 
     def member(self, chat, user):
         return self.tg.call("getChatMember", chat_id=chat, user_id=user)
@@ -624,7 +661,35 @@ class Bot:
             evidence["reply_context"] = {
                 k: reply[k] for k in ("text", "caption") if k in reply
             }
+        previews = self.invite_previews(profile)
+        if previews:
+            evidence["invite_previews"] = previews
         return evidence, images
+
+    def invite_previews(self, profile):
+        """Public t.me preview of invite links found in the profile text.
+
+        A profile that points at a private channel says nothing readable on its own;
+        the t.me preview is the only view of what that channel is. Cached per code so
+        the first ten messages cost one lookup, not ten.
+        """
+        raw = unicodedata.normalize(
+            "NFKC", " ".join(str(v) for v in profile.values() if isinstance(v, str))
+        )
+        previews = []
+        seen = set()
+        for match in INVITE_LINK.finditer(raw):
+            code = match.group(1)
+            if code in seen:
+                continue
+            seen.add(code)
+            if len(seen) > INVITE_PREVIEW_LIMIT:
+                break
+            if code not in self.invite_cache:
+                self.invite_cache[code] = self.tg.preview_invite(code)
+            if self.invite_cache[code]:
+                previews.append(self.invite_cache[code])
+        return previews
 
     def trusted(self, chat, subject):
         exempt = self.db.execute(
@@ -765,6 +830,7 @@ class Bot:
         downgrade = None
         basis = None
         category = ""
+        evidence = None
         try:
             evidence, images = self.evidence(
                 chat, subject, sender, message if event != "join" else None
@@ -787,7 +853,22 @@ class Bot:
             # paths require an in-scope category; other advertising passes silently.
             if reaction is not None or event == "join":
                 basis = "profile"  # no message content to carry a verdict
-            factors = profile_factors(evidence["profile"]) if basis == "profile" else set()
+            if (
+                result["verdict"] == "spam"
+                and basis not in ("message", "profile")
+                and profile_ban(profile_factors(profile_signals(evidence)))
+            ):
+                # The model omitted or mistyped basis. When the profile itself passes
+                # the deterministic profile gate the same evidence would be authorised
+                # with basis=profile, so recover the marker instead of letting a
+                # missing field turn a ban into a vote (case 28: a drama-promo profile
+                # voted, expired, and the same account had to be caught again a day
+                # later on its next message).
+                basis = "profile"
+                downgrade = "basis=profile-inferred"
+            factors = (
+                profile_factors(profile_signals(evidence)) if basis == "profile" else set()
+            )
             if referral_funnel(evidence["message"].get("text")):
                 # Deterministic shape rule, checked before the scope gate: a bare
                 # referral deep link has no category to judge, so the model's
@@ -905,6 +986,49 @@ class Bot:
             self.db.execute(
                 "UPDATE observations SET checked=? WHERE id=?",
                 (digest, observation["id"]),
+            )
+            snapshot = None
+            if evidence is not None:
+                snapshot = json.dumps(
+                    {
+                        "event": evidence["event"],
+                        "profile": {
+                            k: (v[:400] if isinstance(v, str) else v)
+                            for k, v in evidence["profile"].items()
+                        },
+                        "message": {
+                            k: (v[:800] if isinstance(v, str) else v)
+                            for k, v in (evidence.get("message") or {}).items()
+                            if k not in ("entities", "caption_entities")
+                        },
+                        "media": [
+                            {
+                                k: (v[:400] if isinstance(v, str) else v)
+                                for k, v in item.items()
+                            }
+                            for item in (evidence.get("media") or [])[:3]
+                        ],
+                        "missing_media": evidence.get("missing_media"),
+                        "invite_previews": evidence.get("invite_previews"),
+                        "reply_context": evidence.get("reply_context"),
+                    },
+                    ensure_ascii=False,
+                )
+            self.db.execute(
+                "INSERT INTO decisions(chat,identity,event,created,verdict,downgrade,category,basis,model,reason,snapshot) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    chat,
+                    subject,
+                    event,
+                    time.time(),
+                    result["verdict"],
+                    downgrade,
+                    category or None,
+                    basis or None,
+                    getattr(self.classifier, "served_by", None),
+                    " ".join(result["reason"].split()),
+                    snapshot,
+                ),
             )
         # One line per classification: the group-visible reason a case exists or not.
         LOG.info(

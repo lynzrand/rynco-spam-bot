@@ -175,9 +175,18 @@ DM a member.
 - Every classification is logged as one line — `case=`, `chat=`, `identity=`, `event=`,
   `verdict=` (with the code-level downgrade in parentheses when one applied),
   `basis=`, `category=` (`-` when empty), `media=` (the inspection gaps), and the
-  model's `reason=`. That line is the only
-  record of a clean decision and of why a review was opened; the update payload and the
-  evidence themselves are not stored.
+  model's `reason=`. The same decision is also stored in the `decisions` table with a
+  compact evidence snapshot (profile fields, message text/caption, media notes, invite
+  previews; not the 30-entry context window), so a missed account can be reviewed for
+  what the classifier actually saw (2026-12-20). Previews are fetched only for
+  `t.me/+…` invite links found in a profile; the link target is otherwise opaque.
+- An invite link in the profile is resolved to its public t.me preview (channel title
+  and description) and handed to the model as `invite_previews`, so a profile that
+  only points at a private channel can be judged by what that channel advertises.
+  Its text also counts for the profile factor gate. A spam verdict whose `basis` the
+  model omitted is re-derived from that gate when the profile itself passes it
+  (`basis=profile-inferred`), instead of losing the ban to a vote (case 28,
+  2026-12-19).
 
 ## Media inspection
 
@@ -242,8 +251,8 @@ collusion by three accounts.
 ## Verification
 
 ```sh
-python3 -m unittest -v
-python3 -m py_compile api.py bot.py media.py test_bot.py test_media.py smoke_test.py
+python3 -m unittest test_bot test_media test_review
+python3 -m py_compile api.py bot.py media.py review.py test_bot.py test_media.py smoke_test.py
 ```
 
 Tests use fake Telegram calls and a temporary database. They cover counting/edits,
@@ -259,6 +268,23 @@ task/rebate scam, scam warnings, a PNG image, profile funnels, an advertising bi
 greeting, and an account-selling message. It checks expected verdicts and
 exits nonzero on a mismatch or API error. This is a small integration smoke test,
 not an accuracy benchmark. Source formatting uses Black.
+
+## Reviewing misses
+
+`review.py` is a read-only operator tool on the same host (and database) as the bot:
+
+```sh
+set -a; . ./.env; set +a
+python3 review.py --days 30          # or --json
+```
+
+It sweeps `getChatMember` for identities observed in the window and reports three
+lists: accounts now **kicked** without any bot ban case (a miss — the bot never
+banned them), review warnings opened in the window and how they ended, and bans that
+followed an earlier clean verdict. It changes no moderation state and writes
+nothing. `review.py --no-sweep` skips the Telegram sweep. The weekly review cron on
+Camellia runs it via `scripts/spam-review.py` and keeps the already-seen identities
+in `~/.local/state/spam-review/state.json`.
 
 ## Prompt research
 
