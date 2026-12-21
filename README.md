@@ -299,6 +299,14 @@ suspicious even when the bio is unavailable. Quoting/reporting that
 wording and factual occupations remain distinct from promotion. These decisions
 use the model prompt, not a separate keyword filter.
 
+Avatar text (2026-12-21): the model also returns `avatar_text` (the literal words it
+reads in the sender's profile photo) and `avatar_confidence`. Only a `high` self-report
+is used, and only through the same deterministic `profile_factors`/`profile_ban` gate
+as bio text — a promo avatar whose quote carries a brand plus a handle/site (or a
+claim phrase) can ban with no bio at all, while a one-class avatar or a `low`
+confidence reading still opens a member vote. The quote and confidence are stored in
+the decision snapshot (`avatar`) and logged on the `Decision` line.
+
 - [Chinese police: 20 fraud patterns][patterns] informed task/rebate scams,
   sexual-advertising funnels, unknown QR links, fake support, guaranteed-return
   bait, and money-mule recruitment. The prompt uses behavior examples, not the

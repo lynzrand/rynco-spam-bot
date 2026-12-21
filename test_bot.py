@@ -62,6 +62,8 @@ class FakeClassifier:
         self.reason = "Test evidence."
         self.basis = "message"
         self.category = "gambling"
+        self.avatar_text = ""
+        self.avatar_confidence = "low"
         self.calls = []
         self.error = None
 
@@ -70,7 +72,9 @@ class FakeClassifier:
         if self.error:
             raise self.error
         result = {
-            "verdict": self.verdict, "reason": self.reason, "category": self.category
+            "verdict": self.verdict, "reason": self.reason, "category": self.category,
+            "avatar_text": self.avatar_text,
+            "avatar_confidence": self.avatar_confidence,
         }
         if self.basis:
             result["basis"] = self.basis
@@ -191,6 +195,81 @@ class BotTests(CaseFixture):
         self.assertTrue({"drama", "funnel"} <= factors, factors)
         # A short-drama channel in the display name counts the same way.
         self.assertIn("drama", profile_factors({"first_name": "牛牛短剧"}))
+
+    def test_confident_avatar_text_bans_without_any_bio(self):
+        # Rynco, 2026-12-21: 「如果模型对头像已经很确定，那么也可以直接封」 — the
+        # model quotes what it reads on the profile photo and reports high
+        # confidence; the same deterministic factor gate then applies to it.
+        self.model.verdict = "spam"
+        self.model.basis = "profile"
+        self.model.category = "drama"
+        self.model.avatar_text = "牛牛短剧 @nndj"
+        self.model.avatar_confidence = "high"
+        self.send(text="前面铺垫了这么久今天才爆出来，后面肯定还有第二波反转")
+        self.assertEqual(self.case()["phase"], "banned")
+        self.assertTrue(self.tg.calls_for("banChatMember"))
+
+    def test_low_confidence_avatar_text_stays_a_vote(self):
+        self.model.verdict = "spam"
+        self.model.basis = "profile"
+        self.model.category = "drama"
+        self.model.avatar_text = "牛牛短剧 @nndj"
+        self.model.avatar_confidence = "low"
+        with self.assertLogs("spam-bot", level="INFO") as logs:
+            self.send(text="水底下的利益链估计比通报出来的深得多")
+        self.assertEqual(self.case()["phase"], "review")
+        self.assertIn("profile-factors=0", logs.output[-1])
+        self.assertFalse(self.tg.calls_for("banChatMember"))
+
+    def test_one_avatar_class_alone_is_not_enough(self):
+        # A brand word with no handle/site is a single class: members vote.
+        self.model.verdict = "spam"
+        self.model.basis = "profile"
+        self.model.category = "drama"
+        self.model.avatar_text = "短剧"
+        self.model.avatar_confidence = "high"
+        with self.assertLogs("spam-bot", level="INFO") as logs:
+            self.send()
+        self.assertEqual(self.case()["phase"], "review")
+        self.assertIn("profile-factors=1", logs.output[-1])
+
+    def test_avatar_text_cannot_ban_out_of_scope(self):
+        self.model.verdict = "spam"
+        self.model.basis = "profile"
+        self.model.category = "other"
+        self.model.avatar_text = "牛牛短剧 @nndj"
+        self.model.avatar_confidence = "high"
+        with self.assertLogs("spam-bot", level="INFO") as logs:
+            self.send()
+        self.assertIsNone(self.case())
+        self.assertIn("verdict=clean (category=other)", logs.output[-1])
+
+    def test_avatar_text_joins_profile_text_factors(self):
+        # One class from the bio plus one from the avatar reaches the gate.
+        self.model.verdict = "spam"
+        self.model.basis = "profile"
+        self.model.category = "gambling"
+        self.model.avatar_text = "KK8.to 注册即送1888U"
+        self.model.avatar_confidence = "high"
+        self.tg.chat["description"] = "领取豪华礼品"
+        self.send()
+        self.assertEqual(self.case()["phase"], "banned")
+
+    def test_avatar_text_is_recorded_in_the_decision_snapshot(self):
+        self.model.verdict = "spam"
+        self.model.basis = "profile"
+        self.model.category = "drama"
+        self.model.avatar_text = "牛牛短剧 @nndj"
+        self.model.avatar_confidence = "high"
+        with self.assertLogs("spam-bot", level="INFO") as logs:
+            self.send()
+        row = self.db.execute(
+            "SELECT snapshot FROM decisions ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        snapshot = json.loads(row["snapshot"])
+        self.assertEqual(snapshot["avatar"]["text"], "牛牛短剧 @nndj")
+        self.assertEqual(snapshot["avatar"]["confidence"], "high")
+        self.assertIn("avatar=牛牛短剧 @nndj", logs.output[-1])
 
     def test_gambling_site_bio_bans_with_ordinary_name(self):
         # Rynco, 2026-12-16: 名字没问题，头像和/或简介是赌博网站（或「领取豪华礼品」这类）就算。
@@ -1638,6 +1717,39 @@ class ClassifierTests(unittest.TestCase):
                 "api.request_json", return_value=completion(content)
             ):
                 self.assertEqual(client.classify({}, [])["basis"], expected)
+
+    def test_avatar_fields_are_normalized_and_never_fail_the_response(self):
+        client = Classifier("https://example.invalid/v1", "test", "test", "test")
+        for text, confidence, expected in (
+            ("牛牛短剧 @nndj", "high", ("牛牛短剧 @nndj", "high")),
+            ("  牛牛短剧\n@nndj  ", " HIGH ", ("牛牛短剧 @nndj", "high")),
+            ("牛牛短剧 @nndj", "medium", ("牛牛短剧 @nndj", "low")),
+            ("牛牛短剧 @nndj", None, ("牛牛短剧 @nndj", "low")),
+            (None, "high", ("", "high")),
+            (123, "high", ("", "high")),
+            (["x"], "high", ("", "high")),
+            ("x" * 200, "high", ("x" * 120, "high")),
+        ):
+            content = {
+                "verdict": "clean",
+                "reason": "x",
+                "category": "other",
+                "avatar_text": text,
+                "avatar_confidence": confidence,
+            }
+            with self.subTest(text=text, confidence=confidence), patch(
+                "api.request_json",
+                return_value={
+                    "choices": [
+                        {"finish_reason": "stop",
+                         "message": {"content": json.dumps(content)}}
+                    ]
+                },
+            ):
+                result = client.classify({}, [])
+                self.assertEqual(
+                    (result["avatar_text"], result["avatar_confidence"]), expected
+                )
 
     def test_category_is_normalized_and_never_fails_the_response(self):
         client = Classifier("https://example.invalid/v1", "test", "test", "test")

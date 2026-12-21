@@ -234,11 +234,29 @@ class Classifier:
                 basis = " ".join(basis.split())[:24]
             category = verdict.get("category")
             category = " ".join(category.split())[:24] if isinstance(category, str) else ""
+            # The model's own reading of the profile photo. Only a verbatim quote with
+            # a "high" self-report is ever used, and even then it goes through the same
+            # deterministic factor gate as profile text (see Bot.observe).
+            avatar_text = verdict.get("avatar_text")
+            avatar_text = (
+                " ".join(avatar_text.split())[:120]
+                if isinstance(avatar_text, str)
+                else ""
+            )
+            avatar_confidence = verdict.get("avatar_confidence")
+            avatar_confidence = (
+                "high"
+                if isinstance(avatar_confidence, str)
+                and avatar_confidence.strip().lower() == "high"
+                else "low"
+            )
             return {
                 "verdict": verdict["verdict"],
                 "reason": verdict["reason"],
                 "basis": basis,
                 "category": category,
+                "avatar_text": avatar_text,
+                "avatar_confidence": avatar_confidence,
             }
         except (KeyError, IndexError, TypeError, ValueError):
             raise APIError("Invalid classifier response") from None

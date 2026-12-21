@@ -404,8 +404,8 @@ def profile_factors(profile):
     return factors
 
 
-def profile_signals(evidence):
-    """The profile text the factor gate checks, invite previews included.
+def profile_signals(evidence, avatar_text=""):
+    """The profile text the factor gate checks, invite previews and avatar included.
 
     An invite link in the bio is opaque to the text gate; the public channel
     preview fetched for the classifier is the very promotion the profile points
@@ -413,6 +413,12 @@ def profile_signals(evidence):
     "Eva | Exclusive Sanctuary" adult-funnel profiles carried only an invite
     link, and the preview's "VIP Access" plus a site address proves the ad
     shape).
+
+    ``avatar_text`` is the literal text the model read off the sender's profile
+    photo and reported with confidence "high" (Rynco, 2026-12-21: 「如果模型对
+    头像已经很确定，那么也可以直接封」). It enters the same deterministic gate as
+    bio text — the model only supplies the words, the code still decides — and
+    an empty string leaves the gate exactly as it was.
     """
     signals = dict(evidence["profile"])
     previews = evidence.get("invite_previews")
@@ -421,7 +427,17 @@ def profile_signals(evidence):
             f"{item.get('title', '')} {item.get('description', '')}"
             for item in previews
         )
+    if avatar_text:
+        signals["avatar_text"] = avatar_text
     return signals
+
+
+def avatar_evidence(result):
+    """The avatar text the model quoted, only when it reported high confidence."""
+    if str(result.get("avatar_confidence") or "").lower() != "high":
+        return ""
+    text = result.get("avatar_text")
+    return text if isinstance(text, str) else ""
 
 
 def profile_ban(factors):
@@ -829,6 +845,7 @@ class Bot:
         missing_media = []
         downgrade = None
         basis = None
+        avatar_text = ""
         category = ""
         evidence = None
         try:
@@ -845,6 +862,7 @@ class Bot:
             elif edited:
                 evidence["event"] = "edited_message"
             result = self.classifier.classify(evidence, images)
+            avatar_text = avatar_evidence(result)
             basis = result.get("basis")
             category = str(result.get("category") or "").strip().lower()
             # Code-level guardrails: the model cannot authorize a ban on its own. Spam in
@@ -856,7 +874,7 @@ class Bot:
             if (
                 result["verdict"] == "spam"
                 and basis not in ("message", "profile")
-                and profile_ban(profile_factors(profile_signals(evidence)))
+                and profile_ban(profile_factors(profile_signals(evidence, avatar_text)))
             ):
                 # The model omitted or mistyped basis. When the profile itself passes
                 # the deterministic profile gate the same evidence would be authorised
@@ -867,7 +885,9 @@ class Bot:
                 basis = "profile"
                 downgrade = "basis=profile-inferred"
             factors = (
-                profile_factors(profile_signals(evidence)) if basis == "profile" else set()
+                profile_factors(profile_signals(evidence, avatar_text))
+                if basis == "profile"
+                else set()
             )
             if referral_funnel(evidence["message"].get("text")):
                 # Deterministic shape rule, checked before the scope gate: a bare
@@ -1011,6 +1031,10 @@ class Bot:
                         "missing_media": evidence.get("missing_media"),
                         "invite_previews": evidence.get("invite_previews"),
                         "reply_context": evidence.get("reply_context"),
+                        "avatar": {
+                            "text": avatar_text or None,
+                            "confidence": result.get("avatar_confidence"),
+                        },
                     },
                     ensure_ascii=False,
                 )
@@ -1032,7 +1056,7 @@ class Bot:
             )
         # One line per classification: the group-visible reason a case exists or not.
         LOG.info(
-            "Decision case=%s chat=%s identity=%s event=%s verdict=%s%s basis=%s category=%s media=%s model=%s reason=%s",
+            "Decision case=%s chat=%s identity=%s event=%s verdict=%s%s basis=%s category=%s media=%s avatar=%s model=%s reason=%s",
             case_id or "-",
             chat,
             subject,
@@ -1042,6 +1066,7 @@ class Bot:
             basis or "-",
             category or "-",
             ",".join(missing_media) or "-",
+            avatar_text or "-",
             getattr(self.classifier, "served_by", None) or "-",
             " ".join(result["reason"].split()),
         )
